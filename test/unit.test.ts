@@ -1,8 +1,21 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { findProjectRoot } from "../src/cli/project.ts";
+import {
+  checkoutJiraBranch,
+  countTasks,
+  initWorkspace,
+  jiraContext,
+  jiraStatus,
+  loadWorkspace,
+  openJira,
+  setActiveJira,
+  activeJira,
+} from "../src/cli/workspace.ts";
 import { test } from "node:test";
 import { expandTemplate } from "../src/cli/commands.ts";
 import { displayCommand } from "../src/cli/local-tools.ts";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { deepMerge, presetSessionMeta, presetSpawnEnv } from "../src/daemon/presets.ts";
@@ -128,4 +141,108 @@ test("windowsCommandLine pone comillas solo donde hace falta", () => {
     windowsCommandLine("C:\\Program Files\\nodejs\\npx.cmd", ["-y", "a b", 'x"y']),
     '"C:\\Program Files\\nodejs\\npx.cmd" -y "a b" "x""y"',
   );
+});
+
+// ─── Workspace y Jiras ───────────────────────────────────────────────────────
+function makeWorkspace(): string {
+  const root = mkdtempSync(path.join(tmpdir(), "relay-ws-"));
+  for (const c of ["icms", "iops"]) {
+    const dir = path.join(root, c);
+    mkdirSync(dir);
+    spawnSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+    spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: dir });
+  }
+  return root;
+}
+const commit = (dir: string, msg: string) =>
+  spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", msg], { cwd: dir });
+
+test("workspace init detecta componentes y no toca sus repos", () => {
+  const root = makeWorkspace();
+  try {
+    const res = initWorkspace(root);
+    assert.deepEqual(res.components, ["icms", "iops"]);
+    assert.ok(res.created.includes(".relay-workspace.yaml") && res.created.includes("AGENTS.md"));
+    assert.ok(existsSync(path.join(root, "jiras", "_componentes", "iops.md")));
+    assert.ok(!existsSync(path.join(root, "icms", "AGENTS.md")));
+    // Repetirlo no sobrescribe nada.
+    assert.deepEqual(initWorkspace(root).created, []);
+    // Desde un componente, la raíz del proyecto es el workspace.
+    assert.equal(findProjectRoot(path.join(root, "icms")), root);
+    assert.throws(() => initWorkspace(path.join(root, "icms")), /repositorio git/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("workspace rechaza rutas fuera de la raíz", () => {
+  const root = makeWorkspace();
+  try {
+    writeFileSync(path.join(root, ".relay-workspace.yaml"), "components:\n  malo: { path: ../fuera }\n");
+    assert.throws(() => loadWorkspace(root), /dentro del workspace/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("/jira: crea la carpeta, registra la base y sigue la etapa y los cambios desde la base", () => {
+  const root = makeWorkspace();
+  try {
+    initWorkspace(root);
+    mkdirSync(path.join(root, ".specify", "templates"), { recursive: true }); // simula Spec Kit
+    const ws = loadWorkspace(root);
+    assert.throws(() => openJira(ws, "no es clave"), /clave de Jira/);
+    assert.throws(() => openJira(ws, "AB-1", ["otro"]), /componente desconocido/);
+
+    const { key, created } = openJira(ws, "cl_id_srcei-12321", ["icms"]);
+    assert.equal(key, "CL_ID_SRCEI-12321");
+    assert.ok(created);
+    setActiveJira(ws, key);
+    assert.equal(activeJira(ws), key);
+    assert.deepEqual(JSON.parse(readFileSync(path.join(root, ".specify", "feature.json"), "utf8")), {
+      feature_directory: "jiras/CL_ID_SRCEI-12321",
+    });
+
+    const dir = path.join(root, "jiras", key);
+    writeFileSync(path.join(dir, "jira.txt"), "Validar el campo X\n");
+    writeFileSync(path.join(dir, "captura.png"), "png");
+    writeFileSync(path.join(dir, "spec.md"), "# spec\n");
+    writeFileSync(path.join(dir, "plan.md"), "# plan\n");
+    writeFileSync(path.join(dir, "tasks.md"), "- [x] T1\n- [ ] T2\n  - [X] T3\n");
+    commit(path.join(root, "icms"), "cambio del equipo");
+
+    let s = jiraStatus(ws, key);
+    assert.equal(s.stage, "implementación");
+    assert.deepEqual(s.tasks, { done: 2, total: 3 });
+    assert.deepEqual(s.attachments, ["captura.png"]);
+    assert.ok(s.hasInfo);
+    assert.equal(s.components[0].commitsSinceBase, 1);
+    assert.equal(s.components[0].onJiraBranch, false);
+
+    const ctx = jiraContext(ws, s);
+    assert.match(ctx, /Jira activo CL_ID_SRCEI-12321/);
+    assert.match(ctx, /adjuntos: captura\.png/);
+    assert.match(ctx, /SPECIFY_FEATURE_DIRECTORY=jiras\/CL_ID_SRCEI-12321/);
+    assert.match(ctx, /1 commit\(s\) nuevos desde la base/);
+
+    const res = checkoutJiraBranch(ws, key);
+    assert.deepEqual(res.map((r) => [r.component, r.ok]), [["icms", true]]);
+    s = jiraStatus(ws, key);
+    assert.equal(s.components[0].branch, "feature/CL_ID_SRCEI-12321");
+    assert.ok(s.components[0].onJiraBranch);
+    // iops no se tocó
+    assert.equal(spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: path.join(root, "iops"), encoding: "utf8" }).stdout.trim(), "main");
+
+    // Reabrir con otros componentes actualiza la lista pero conserva la base.
+    openJira(ws, key, ["icms", "iops"]);
+    assert.equal(jiraStatus(ws, key).components.length, 2);
+    setActiveJira(ws, undefined);
+    assert.equal(activeJira(ws), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("countTasks cuenta las casillas de tasks.md", () => {
+  assert.deepEqual(countTasks("- [ ] a\n* [x] b\ntexto [x]\n"), { done: 1, total: 2 });
 });

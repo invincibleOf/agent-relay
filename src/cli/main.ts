@@ -42,6 +42,26 @@ import {
   type ReplayTurn,
 } from "./sessions.js";
 import { connectRelay, type RelayConnection } from "./transport.js";
+import {
+  SPECKIT_INIT_ARGS,
+  SPECKIT_INSTALL_HINT,
+  WORKSPACE_FILE,
+  activeJira,
+  checkoutJiraBranch,
+  findWorkspaceRoot,
+  hasSpecKit,
+  initWorkspace,
+  jiraContext,
+  jiraStatus,
+  jiraSummary,
+  listJiras,
+  loadWorkspace,
+  openJira,
+  setActiveJira,
+  specifyVersion,
+  type JiraStatus,
+  type Workspace,
+} from "./workspace.js";
 
 const HELP = `${st.bold(st.accent("◆ agent-relay"))} ${st.gray(`v${packageVersion()}`)}
 Agentes de código que corren en otra máquina y trabajan sobre tu proyecto local.
@@ -53,6 +73,7 @@ ${st.bold("Uso")}
   relay --resume [id]              Elige una sesión anterior (o reanuda la indicada)
   relay sessions                   Lista las sesiones de este proyecto
   relay doctor [opciones]          Verifica conexión, agente, puente y ripgrep
+  relay workspace init [comp…]     Prepara la carpeta de componentes (Jiras + Spec Kit)
 
 ${st.bold("Opciones")}
   -H, --host <nombre>     Host definido en ${tildify(defaultCliConfigPath())}
@@ -64,6 +85,8 @@ ${st.bold("Opciones")}
   -y, --yes               Aprueba automáticamente los permisos que pida el agente
       --cwd <ruta>        Carpeta del proyecto (por defecto la actual)
       --thoughts          Muestra el razonamiento del agente si lo envía
+      --speckit           Con workspace init: instala Spec Kit sin preguntar
+      --no-speckit        Con workspace init: no instala Spec Kit
   -c, --config <ruta>     Archivo de configuración del CLI
   -v, --version
   -h, --help
@@ -76,6 +99,7 @@ const BUILTIN_COMMANDS: Array<[string, string]> = [
   ["/new", "Nueva sesión con el agente"],
   ["/resume [n|id]", "Lista las sesiones de este proyecto y reanuda una"],
   ["/init", "Crea o mejora AGENTS.md (formato abierto)"],
+  ["/jira [clave] [comp,…]", "Abre o crea un Jira del workspace y lo deja activo (/jira lista, /jira rama, /jira off)"],
   ["/model [id]", "Muestra o cambia el modelo"],
   ["/mode [id]", "Muestra o cambia el modo del agente"],
   ["/commands", "Comandos personalizados y del agente"],
@@ -86,6 +110,7 @@ const BUILTIN_COMMANDS: Array<[string, string]> = [
 ];
 
 interface Context {
+  ws?: Workspace;
   host: ResolvedHost;
   ready: ReadyFrame;
   init: InitializeResponse;
@@ -131,6 +156,8 @@ async function main() {
       yes: { type: "boolean", short: "y" },
       cwd: { type: "string" },
       thoughts: { type: "boolean" },
+      speckit: { type: "boolean" },
+      "no-speckit": { type: "boolean" },
       config: { type: "string", short: "c" },
       version: { type: "boolean", short: "v" },
       help: { type: "boolean", short: "h" },
@@ -141,6 +168,10 @@ async function main() {
   if (values.version) return void process.stdout.write(`${packageVersion()}\n`);
 
   const subcommand = positionals[0];
+  if (subcommand === "workspace") {
+    await workspaceCommand(positionals.slice(1), values.cwd ?? process.cwd(), values.speckit ? true : values["no-speckit"] ? false : undefined);
+    return;
+  }
   const isDoctor = subcommand === "doctor";
   const isSessions = subcommand === "sessions";
   const interactive = values.print === undefined && !isDoctor && !isSessions;
@@ -151,6 +182,15 @@ async function main() {
   const root = findProjectRoot(values.cwd ?? process.cwd());
   const pid = projectId(root);
   const { files, warnings: projectWarnings } = collectProjectFiles(root);
+  const ws = findWorkspaceRoot(root) === root ? loadWorkspace(root) : undefined;
+  /** El contexto del Jira activo se antepone al siguiente mensaje (tras activarlo o abrir sesión). */
+  let jiraContextPending = Boolean(ws && activeJira(ws));
+  const withJiraContext = (prompt: ContentBlock[]): ContentBlock[] => {
+    const key = ws && jiraContextPending ? activeJira(ws) : undefined;
+    jiraContextPending = false;
+    if (!ws || !key) return prompt;
+    return [{ type: "text", text: jiraContext(ws, jiraStatus(ws, key)) }, ...prompt];
+  };
 
   const renderer = new Renderer(values.thoughts ?? false);
   const tools = new LocalTools(root, cfg.permissions.extraRoots, (k, d) => renderer.local(k, d));
@@ -284,7 +324,7 @@ async function main() {
   let live = await openLive();
   if (interactive) process.stdout.write("\x1b[2K");
 
-  const ctx: Context = { host, ready: live.relay.ready, init: live.init, root, files, renderer };
+  const ctx: Context = { host, ready: live.relay.ready, init: live.init, root, files, renderer, ws };
   const warnings = [...projectWarnings, ...connectionWarnings(ctx)];
 
   if (isDoctor) {
@@ -372,7 +412,7 @@ async function main() {
     process.stderr.write(st.gray(`agent-relay v${packageVersion()} · ${live.relay.ready.provider} en ${live.relay.ready.daemon.hostname}\n`));
     if (resumeSummary.length) process.stderr.write(st.gray(`${stripAnsi(resumeSummary[0]).trim()}\n`));
     for (const w of warnings) process.stderr.write(st.yellow(`! ${w}\n`));
-    const prompt = await buildPrompt(values.print ?? "", process.cwd(), [], live.init, renderer);
+    const prompt = withJiraContext(await buildPrompt(values.print ?? "", process.cwd(), [], live.init, renderer));
     const stop = await runTurn(live.acp, session!.id, prompt, renderer, false);
     renderer.newline();
     shutdown();
@@ -446,6 +486,7 @@ async function main() {
             session = await newSession(l.acp, root, renderer);
             renderer.sessionTitle = undefined;
             rememberSession(pid, l.relay.ready.provider, session.id);
+            jiraContextPending = true;
             renderer.line(st.gray(`  nueva sesión ${session.id.slice(0, 8)}`));
             continue;
           }
@@ -468,6 +509,7 @@ async function main() {
             }
             renderer.line();
             for (const line of await resumeById(target.sessionId, target)) renderer.line(line);
+            jiraContextPending = true;
             continue;
           }
           case "reconnect":
@@ -507,6 +549,16 @@ async function main() {
             }
             continue;
           }
+          case "jira":
+          case "jiras": {
+            if (!ws) {
+              renderer.line(st.gray(`  /jira funciona en un workspace de componentes. Créalo con: relay workspace init (en la carpeta que contiene los componentes)`));
+              continue;
+            }
+            const activated = jiraCommand(ws, args, ctx.ready.provider, renderer);
+            if (activated) jiraContextPending = true;
+            continue;
+          }
           case "init":
             promptText = INIT_PROMPT + (args ? `\n\nIndicaciones adicionales: ${args}` : "");
             break;
@@ -526,7 +578,7 @@ async function main() {
     try {
       const l = await getLive();
       const images = editor?.takeAttachments<ImageAttachment>() ?? [];
-      const prompt = await buildPrompt(promptText, process.cwd(), images, l.init, renderer);
+      const prompt = withJiraContext(await buildPrompt(promptText, process.cwd(), images, l.init, renderer));
       await runTurn(l.acp, session!.id, prompt, renderer, true);
     } catch (err) {
       renderer.line(st.red(`  ✗ ${(err as Error).message}`));
@@ -577,9 +629,11 @@ function printBanner(ctx: Context, session: { id: string; modes: SessionModeStat
   ];
   if (model || mode) entries.push(["modelo", [model, mode && st.gray(`modo ${mode}`)].filter(Boolean).join(st.gray(" · "))]);
   entries.push(["puente", bridgeLabel(ready)]);
-  const summary = projectSummary(files, loadCustomCommands(root).size);
+  const summary = ctx.ws ? workspaceSummary(ctx.ws, files) : projectSummary(files, loadCustomCommands(root).size);
   const room = Math.max(20, termWidth() - 14 - visibleWidth(summary) - 3);
-  entries.push(["proyecto", `${st.bold(truncateStart(tildify(root), room))} ${st.gray("·")} ${summary}`]);
+  entries.push([ctx.ws ? "workspace" : "proyecto", `${st.bold(truncateStart(tildify(root), room))} ${st.gray("·")} ${summary}`]);
+  const jira = ctx.ws && activeJira(ctx.ws);
+  if (ctx.ws) entries.push(["jira", jira ? `${st.bold(jira)} ${st.gray(`· ${jiraSummary(jiraStatus(ctx.ws, jira))}`)}` : st.gray("ninguno activo (usa /jira <clave>)")]);
   for (const l of rows(entries, st)) process.stdout.write(`${l}\n`);
 
   if (warnings.length) process.stdout.write("\n");
@@ -628,6 +682,10 @@ function statusRows(ctx: Context, session: ActiveSession, connected: boolean): s
   if (mode) entries.push(["modo", mode]);
   entries.push(["puente", bridgeLabel(ready)]);
   entries.push(["espejo", st.gray(tildify(ready.remoteWorkspace))]);
+  if (ctx.ws) {
+    const jira = activeJira(ctx.ws);
+    entries.push(["jira", jira ? `${jira} ${st.gray(jiraSummary(jiraStatus(ctx.ws, jira)))}` : st.gray("ninguno activo")]);
+  }
   const title = renderer.sessionTitle ?? session.title;
   entries.push(["sesión", `${title ? `${truncate(title, 50)} ` : ""}${st.gray(session.id)}`]);
   return rows(entries, st);
@@ -730,6 +788,174 @@ function flattenChoices(opt: SessionConfigOption): Array<{ value: string; name: 
   return (opt.options as Array<{ value?: string; name?: string; options?: Array<{ value: string; name: string }> }>)
     .flatMap((o) => o.options ?? [o])
     .filter((o): o is { value: string; name: string } => typeof o.value === "string");
+}
+
+// ─── Workspace y Jiras ───────────────────────────────────────────────────────
+
+function workspaceSummary(ws: Workspace, files: ProjectFile[]): string {
+  const parts = [`${ws.components.length} componente${ws.components.length === 1 ? "" : "s"}`];
+  parts.push(hasSpecKit(ws.root) ? `Spec Kit ${st.green("✓")}` : st.gray("sin Spec Kit"));
+  if (!files.some((f) => f.path === "AGENTS.md")) parts.push(st.gray("sin AGENTS.md"));
+  return parts.join(st.gray(" · "));
+}
+
+/** Cómo se invoca un skill de Spec Kit según el proveedor (Codex usa $skill). */
+const speckit = (provider: string, name: string) => `${provider === "codex" ? "$" : "/"}speckit-${name}`;
+
+function nextStep(ws: Workspace, s: JiraStatus, provider: string): string {
+  const sk = hasSpecKit(ws.root);
+  if (!s.hasInfo) return `completa ${s.rel}/jira.txt (y deja ahí los adjuntos); luego pide "analiza el Jira"`;
+  switch (s.stage) {
+    case "análisis":
+      return sk ? `pide "analiza el Jira" o ${speckit(provider, "specify")} <resumen del Jira>` : `pide "analiza el Jira y propón un plan"`;
+    case "especificación":
+      return sk ? `${speckit(provider, "clarify")} si hay dudas, luego ${speckit(provider, "plan")}` : "revisa la spec y pide el plan";
+    case "plan":
+      return sk ? speckit(provider, "tasks") : "pide las tareas";
+    case "tareas":
+      return `${s.components.some((c) => !c.onJiraBranch) ? "/jira rama y " : ""}${sk ? speckit(provider, "implement") : "pide implementar"}`;
+    case "implementación":
+      return sk ? `${speckit(provider, "implement")} continúa con las tareas pendientes` : "continúa con las tareas pendientes";
+    case "completo":
+      return "revisa los cambios en cada componente y prepara el PR";
+  }
+}
+
+function printJiraStatus(ws: Workspace, key: string, provider: string, renderer: Renderer) {
+  const s = jiraStatus(ws, key);
+  renderer.line();
+  renderer.line(`  ${st.bold(st.accent(`◆ ${s.key}`))}  ${st.gray(jiraSummary(s))}`);
+  const entries: Array<[string, string]> = [
+    ["carpeta", tildify(s.dir)],
+    ["jira.txt", s.hasInfo ? st.green("✓") : st.yellow("sin completar")],
+  ];
+  if (s.attachments.length) entries.push(["adjuntos", s.attachments.join(", ")]);
+  const docs = s.docs.filter((d) => d !== "jira.txt");
+  if (docs.length) entries.push(["documentos", docs.join(", ")]);
+  entries.push(["rama", s.meta.branch]);
+  if (!s.components.length) entries.push(["componentes", st.gray(`sin definir (el agente los propone, o /jira ${s.key} <comp,…>)`)]);
+  for (const c of s.components) {
+    const branch = c.onJiraBranch ? st.green(`✓ ${c.branch}`) : `${c.branch ?? "?"}${c.jiraBranchExists ? st.gray(` (existe ${s.meta.branch})`) : ""}`;
+    const drift = c.commitsSinceBase ? st.yellow(` · ${c.commitsSinceBase} commit(s) desde la base ${c.base}`) : c.base ? st.gray(` · base ${c.base}`) : "";
+    entries.push([c.name, `${branch}${drift}`]);
+  }
+  entries.push(["siguiente", st.cyan(nextStep(ws, s, provider))]);
+  for (const l of rows(entries, st, "    ")) renderer.line(l);
+}
+
+/**
+ * /jira                  estado del Jira activo (o la lista)
+ * /jira lista            Jiras del workspace
+ * /jira <clave> [comp…]  crea/abre y activa; los componentes reemplazan la lista
+ * /jira rama             crea o cambia a feature/<clave> en los componentes del Jira
+ * /jira off              desactiva
+ * Devuelve true si se activó un Jira (para enviar su contexto al agente).
+ */
+function jiraCommand(ws: Workspace, args: string, provider: string, renderer: Renderer): boolean {
+  const [sub = "", ...rest] = args.split(/\s+/).filter(Boolean);
+  const active = activeJira(ws);
+  const lower = sub.toLowerCase();
+
+  if (!sub && active) {
+    printJiraStatus(ws, active, provider, renderer);
+    return false;
+  }
+  if (!sub || lower === "lista" || lower === "list" || lower === "ls") {
+    const keys = listJiras(ws);
+    renderer.line();
+    if (!keys.length) {
+      renderer.line(st.gray(`  No hay Jiras en ${tildify(ws.jirasDir)}. Crea uno con /jira <clave> [componentes].`));
+      return false;
+    }
+    const items = keys.slice(0, 30).map((k): [string, string] => {
+      const s = jiraStatus(ws, k);
+      return [`${k === active ? st.green("●") : " "} ${k}`, st.gray(jiraSummary(s))];
+    });
+    for (const l of rows(items, st)) renderer.line(l);
+    renderer.line(st.gray(`\n  Activa uno con /jira <clave>`));
+    return false;
+  }
+  if (lower === "off" || lower === "ninguno" || lower === "cerrar") {
+    setActiveJira(ws, undefined);
+    renderer.line(st.gray(`  sin Jira activo${active ? ` (era ${active})` : ""}`));
+    return false;
+  }
+  if (lower === "rama" || lower === "branch") {
+    if (!active) throw new Error("no hay Jira activo; usa /jira <clave>");
+    for (const r of checkoutJiraBranch(ws, active)) {
+      renderer.line(`  ${r.ok ? st.green("✓") : st.red("✗")} ${st.bold(r.component)} ${st.gray(r.message)}`);
+    }
+    return true;
+  }
+
+  const components = rest.join(" ").split(/[\s,]+/).filter(Boolean);
+  const { key, created } = openJira(ws, sub, components.length ? components : undefined);
+  setActiveJira(ws, key);
+  renderer.line(`  ${st.accent(created ? "+" : "→")} ${created ? "Jira creado" : "Jira activo"} ${st.bold(key)}`);
+  printJiraStatus(ws, key, provider, renderer);
+  return true;
+}
+
+/** relay workspace init [componentes…]: prepara la carpeta de componentes sin conectar con el daemon. */
+async function workspaceCommand(args: string[], cwd: string, speckitFlag: boolean | undefined) {
+  const [action, ...components] = args;
+  const out = (t = "") => process.stdout.write(`${t}\n`);
+  if (action !== "init") {
+    const wsRoot = findWorkspaceRoot(cwd);
+    if (!wsRoot) {
+      out(`No hay ${WORKSPACE_FILE} en esta carpeta ni en las superiores. Créalo con: relay workspace init`);
+      return;
+    }
+    const ws = loadWorkspace(wsRoot);
+    out(`\n  ${st.bold(st.accent("◆ workspace"))}  ${st.gray(tildify(ws.root))}\n`);
+    const entries: Array<[string, string]> = ws.components.map((c) => [c.name, `${c.rel}${c.description ? st.gray(` · ${c.description}`) : ""}`]);
+    entries.push(["jiras", `${ws.jirasRel}/ ${st.gray(`· ${listJiras(ws).length} · activo ${activeJira(ws) ?? "ninguno"}`)}`]);
+    entries.push(["Spec Kit", hasSpecKit(ws.root) ? st.green("✓") : st.gray("no instalado")]);
+    for (const l of rows(entries, st)) out(l);
+    out();
+    return;
+  }
+
+  const root = path.resolve(cwd);
+  const res = initWorkspace(root, components.length ? components : undefined);
+  out(`\n  ${st.bold(st.accent("◆ workspace"))}  ${st.gray(tildify(root))}\n`);
+  for (const f of res.created) out(`  ${st.green("+")} ${f}`);
+  for (const f of res.existing) out(`  ${st.gray(`· ${f} (ya existía)`)}`);
+  if (!res.components.length) {
+    out(st.yellow(`\n  ! no se detectaron componentes (subcarpetas con .git). Agrégalos en ${WORKSPACE_FILE}.`));
+  } else {
+    out(`\n  componentes: ${res.components.join(", ")}`);
+  }
+
+  if (hasSpecKit(root)) {
+    out(st.gray("\n  Spec Kit ya está instalado en el workspace."));
+  } else if (speckitFlag !== false) {
+    const version = specifyVersion();
+    if (!version) {
+      out(st.gray(`\n  Spec Kit (opcional) no está instalado. Para usarlo:\n    ${SPECKIT_INSTALL_HINT}\n    relay workspace init --speckit`));
+    } else {
+      let go = speckitFlag === true;
+      if (!go && process.stdin.isTTY) {
+        const rl = createInterface({ input: process.stdin, output: process.stdout });
+        const answer = (await rl.question(`\n  ¿Instalar Spec Kit ${version} en el workspace (fuera de los repositorios)? [S/n] `)).trim().toLowerCase();
+        rl.close();
+        go = answer === "" || answer.startsWith("s") || answer.startsWith("y");
+      }
+      if (go) {
+        out(st.gray(`  $ specify ${SPECKIT_INIT_ARGS.join(" ")}`));
+        const r = spawnSync("specify", SPECKIT_INIT_ARGS, { cwd: root, stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", shell: process.platform === "win32" });
+        if (r.status === 0 && hasSpecKit(root)) out(`  ${st.green("✓")} Spec Kit instalado: .specify/ y .agents/skills/speckit-*`);
+        else out(st.red(`  ✗ specify init falló: ${(r.stderr || "").trim().split("\n").slice(-3).join(" ")}`));
+      }
+    }
+  }
+
+  out(`
+  ${st.bold("Siguientes pasos")}
+    1. Completa ${st.cyan("jiras/_componentes/<componente>.md")} (o pídeselo al agente).
+    2. Abre relay en esta carpeta y crea un Jira: ${st.cyan("/jira CL_ID_SRCEI-12321 icms")}
+    3. Recomendado: versiona ${st.cyan("jiras/")} en un repositorio privado propio (git init jiras), nunca en los componentes.
+`);
 }
 
 // ─── Lógica ──────────────────────────────────────────────────────────────────

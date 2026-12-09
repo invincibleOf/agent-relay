@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import path from "node:path";
 import type { ProjectFile } from "../shared/protocol.js";
+import { findWorkspaceRoot } from "./workspace.js";
 
 /** Formatos abiertos que el CLI sincroniza hacia el workspace espejo. */
 export const OPEN_FORMAT_DIR = ".agents"; // .agents/skills, .agents/commands
@@ -16,8 +17,15 @@ const IGNORED_DIRS = new Set([".git", "node_modules", "dist", "build", "target",
 /** Archivos específicos de un proveedor que nunca deben vivir en el proyecto. */
 export const PROVIDER_SPECIFIC_FILES = ["CLAUDE.md", "CLAUDE.local.md", ".claude", ".codex", ".opencode"];
 
-/** Busca la raíz del proyecto subiendo desde `start` hasta encontrar .git o AGENTS.md. */
+/**
+ * Busca la raíz del proyecto subiendo desde `start`. Un workspace
+ * (`.relay-workspace.yaml`) gana sobre cualquier repo que contenga, para que
+ * desde `icms/` la raíz sea la carpeta de componentes; si no hay workspace,
+ * la primera carpeta con .git o AGENTS.md.
+ */
 export function findProjectRoot(start: string): string {
+  const ws = findWorkspaceRoot(start);
+  if (ws) return ws;
   let dir = path.resolve(start);
   for (;;) {
     if (existsSync(path.join(dir, ".git")) || existsSync(path.join(dir, INSTRUCTIONS_FILE))) return dir;

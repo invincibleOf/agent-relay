@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -271,6 +271,58 @@ describe("relay de punta a punta con un agente falso", () => {
     assert.match(r.stdout, /^PROMPT_TEXTO=IMAGENES revisa \[imagen adjunta: foto\.png\]$/m);
     assert.match(r.stdout, /^TOOL=image:image\/png\|text:Imagen foto\.png \(2000×1000, reducida para el análisis\)$/m);
     assert.match(r.stdout, /⌂ lee\s+foto\.png \(imagen 2000×1000\)/);
+  });
+
+  test("workspace: /jira crea y activa el Jira y su contexto llega al agente", async () => {
+    const wsRoot = path.join(base, "Componentes");
+    const icms = path.join(wsRoot, "icms");
+    mkdirSync(icms, { recursive: true });
+    spawnSync("git", ["init", "-q"], { cwd: icms });
+    spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: icms });
+    let r = await runCli(["workspace", "init", "--no-speckit", "--cwd", wsRoot]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /\+ \.relay-workspace\.yaml/);
+    assert.ok(existsSync(path.join(wsRoot, "jiras", "_componentes", "icms.md")));
+    assert.ok(!existsSync(path.join(icms, "AGENTS.md")), "no debe tocar el repo del componente");
+
+    // Interactivo desde dentro de un componente: la raíz es el workspace.
+    const child = spawn(process.execPath, ["--import", tsxLoader, path.join(repo, "src/cli/main.ts"), "--url", `ws://127.0.0.1:${port}/acp`], {
+      cwd: icms,
+      env: { ...process.env, XDG_CONFIG_HOME: path.join(base, "config"), RELAY_TOKEN: token },
+    });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    const waitFor = (re: RegExp, ms = 15000) =>
+      new Promise<void>((resolve, reject) => {
+        const t0 = Date.now();
+        const tick = () => (re.test(out) ? resolve() : Date.now() - t0 > ms ? reject(new Error(`no apareció ${re}:\n${out}`)) : setTimeout(tick, 50));
+        tick();
+      });
+    try {
+      await waitFor(/jira\s+ninguno activo/);
+      assert.match(out, /workspace\s+\S*Componentes/);
+      child.stdin.write("/jira cl_id_srcei-12321 icms\n");
+      await waitFor(/siguiente/);
+      assert.match(out, /Jira creado CL_ID_SRCEI-12321/);
+      child.stdin.write("BLOQUES\n");
+      await waitFor(/BLOQUE1=BLOQUES/);
+      assert.match(out, /BLOQUE0=\[agent-relay · Jira activo CL_ID_SRCEI-12321\]/);
+      child.stdin.write("BLOQUES otra vez\n"); // el contexto solo va una vez
+      await waitFor(/BLOQUE0=BLOQUES otra vez/);
+      child.stdin.write("/exit\n");
+      await new Promise((r) => child.once("close", r));
+    } finally {
+      child.kill();
+    }
+    const meta = readFileSync(path.join(wsRoot, "jiras", "CL_ID_SRCEI-12321", "meta.yaml"), "utf8");
+    assert.match(meta, /components:\n\s+- icms/);
+    assert.match(meta, /branch: feature\/CL_ID_SRCEI-12321/);
+
+    // Al abrir otra vez, el Jira sigue activo y el contexto se envía en el primer mensaje.
+    r = await runCli(["--url", `ws://127.0.0.1:${port}/acp`, "--cwd", icms, "-p", "BLOQUES"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /BLOQUE0=\[agent-relay · Jira activo CL_ID_SRCEI-12321\]/);
   });
 
   test("doctor muestra el agente y el workspace espejo", async () => {

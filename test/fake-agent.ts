@@ -155,6 +155,13 @@ const app = agent({ name: "fake-agent" })
       return { stopReason: "end_turn" };
     }
 
+    // Devuelve cada bloque de texto recibido (para ver el contexto que antepone el CLI).
+    if (promptText.includes("BLOQUES")) {
+      const lines = params.prompt.map((b, i) => `BLOQUE${i}=${b.type === "text" ? b.text.split("\n")[0] : b.type}`);
+      await say(lines.join("\n") + "\n");
+      return { stopReason: "end_turn" };
+    }
+
     if (promptText.startsWith("MUERE")) process.exit(3); // simula que el agente se cae a mitad de turno
     if (promptText.startsWith("ECO ")) {
       const store = loadStore();

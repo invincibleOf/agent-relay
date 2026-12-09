@@ -30,7 +30,7 @@ relay (CLI)                                     relay-daemon
 - [Instalación y configuración en Windows](#windows)
 - [Linux (servidor remoto, p. ej. AWS)](#linux-servidor-remoto)
 - [Red entre las máquinas](#red-entre-las-máquinas)
-- [Uso](#uso) · [Formatos abiertos](#formatos-abiertos-en-tu-proyecto) · [Solución de problemas](#solución-de-problemas) · [Seguridad](#seguridad) · [Desarrollo](#desarrollo)
+- [Uso](#uso) · [Workspace de componentes y Jiras](#workspace-de-componentes-y-jiras-spec-kit) · [Formatos abiertos](#formatos-abiertos-en-tu-proyecto) · [Solución de problemas](#solución-de-problemas) · [Seguridad](#seguridad) · [Desarrollo](#desarrollo)
 
 ## Usos posibles
 
@@ -44,6 +44,7 @@ agent-relay separa **dónde vive el modelo** (credenciales, consumo, proceso del
 | **Equipos livianos** | Una Raspberry Pi, un portátil viejo o un Chromebook con terminal solo necesitan Node y el CLI; el proceso pesado vive en otra parte. |
 | **CI/CD sin secretos en los runners** | `relay -p "revisa este cambio…"` en un pipeline; las llaves están solo en el daemon. |
 | **Gateway de equipo** | Varios desarrolladores contra un daemon con las llaves de la organización: nadie tiene la API key en su máquina y el acceso se revoca quitando un token. |
+| **Trabajo por Jira con Spec Kit, fuera de los repos** | Un [workspace](#workspace-de-componentes-y-jiras-spec-kit) agrupa tus componentes y una carpeta `jiras/` personal; spec, plan y tareas de cada Jira viven ahí y nunca llegan a los repositorios del equipo. |
 | **Cambiar de proveedor sin cambiar de flujo** | Como el proyecto solo usa formatos abiertos, pasar de Claude Code a OpenCode es `relay -a opencode`. |
 
 Como toda operación pasa por el puente del daemon, también es el lugar natural para agregar **auditoría** (registro de cada archivo leído y comando ejecutado) y **políticas** (prohibir leer `.env`, bloquear `rm -rf`, limitar carpetas). Están en la [hoja de ruta](#hoja-de-ruta).
@@ -334,6 +335,7 @@ relay doctor                       # verifica conexión, agente, puente y ripgre
 relay -C                           # continúa la última sesión de este proyecto
 relay --resume                     # elige una sesión anterior de una lista
 relay sessions                     # lista las sesiones de este proyecto
+relay workspace init               # prepara una carpeta de componentes (Jiras + Spec Kit)
 ```
 
 Comandos dentro de la sesión:
@@ -345,6 +347,7 @@ Comandos dentro de la sesión:
 | `/resume [n\|id]` | Lista las sesiones del proyecto y reanuda una |
 | `/reconnect` | Reconecta con el daemon si se agotaron los reintentos automáticos |
 | `/init` | Crea o mejora `AGENTS.md` (sin crear archivos de proveedor) |
+| `/jira [clave] [comp,…]` | Abre o crea un Jira del [workspace](#workspace-de-componentes-y-jiras-spec-kit) y lo deja activo (`/jira lista`, `/jira rama`, `/jira off`) |
 | `/model [id]` | Muestra o cambia el modelo (si el agente lo permite) |
 | `/mode [id]` | Muestra o cambia el modo del agente |
 | `/commands` | Lista comandos personalizados y los que anuncia el agente |
@@ -410,6 +413,59 @@ Ten en cuenta que:
 - Las sesiones son **por proyecto y por máquina**: el espejo se identifica por tu equipo y la ruta del proyecto, así que desde otro computador verás otras sesiones.
 - Son **por proveedor**: una conversación de Claude Code no se puede continuar con OpenCode.
 - Los tres agentes soportados (Claude Code, OpenCode y Codex) permiten reanudar; con Claude Code está verificado de punta a punta.
+
+## Workspace de componentes y Jiras (Spec Kit)
+
+Pensado para cuando trabajas por tickets sobre varios componentes (cada uno su propio repositorio) y **nada de tu flujo personal puede subir a esos repositorios**: ni Spec Kit, ni las specs, ni las notas del Jira. El resto del equipo sigue trabajando como quiera.
+
+```
+Componentes/                      ← raíz del workspace (no es un repo)
+├── .relay-workspace.yaml         ← lo crea relay workspace init
+├── AGENTS.md                     ← reglas del flujo para el agente
+├── .agents/skills/speckit-*      ← Spec Kit (opcional)
+├── .specify/                     ← plantillas y scripts de Spec Kit
+├── jiras/                        ← personal; recomendable versionarla en un repo privado propio
+│   ├── _componentes/icms.md      ← principios de cada componente (su "constitución")
+│   └── CL_ID_SRCEI-12321/
+│       ├── jira.txt              ← lo que copias del Jira
+│       ├── captura.png, correo.eml…  ← adjuntos
+│       ├── meta.yaml             ← componentes, rama y commit base de cada uno
+│       └── spec.md, plan.md, tasks.md
+├── icms/                         ← repo git
+└── iops/                         ← repo git
+```
+
+**Preparar la carpeta** (una sola vez, no necesita el daemon):
+
+```bash
+cd ~/Componentes
+relay workspace init            # detecta los repos, crea jiras/ y AGENTS.md; ofrece instalar Spec Kit
+relay workspace                 # muestra el estado del workspace
+```
+
+Spec Kit es opcional. Si quieres usarlo instala antes `specify` (requiere [uv](https://docs.astral.sh/uv/) y Python 3.11+) y repite `relay workspace init --speckit`:
+
+```bash
+uv tool install specify-cli --from git+https://github.com/github/spec-kit.git
+```
+
+Se instala con la integración de skills en `.agents/skills` (formato abierto, sirve para Claude Code, Codex y OpenCode) y scripts en Python (iguales en macOS, Windows y Linux). Nada de esto queda dentro de `icms/` ni `iops/`.
+
+**Trabajar un Jira.** Abre `relay` en la carpeta del workspace o dentro de cualquier componente (la raíz siempre es el workspace, así el agente ve todos los componentes):
+
+| Comando | Qué hace |
+|---|---|
+| `/jira CL_ID_SRCEI-12321 icms` | Crea `jiras/CL_ID_SRCEI-12321/` (con `jira.txt` y `meta.yaml`), guarda el commit actual de cada componente como base y lo deja activo. Varios componentes: `icms,iops`. |
+| `/jira` | Estado del Jira activo: etapa, tareas hechas, adjuntos, rama de cada componente, commits nuevos desde la base y el siguiente paso sugerido. |
+| `/jira lista` | Todos los Jiras con su etapa. |
+| `/jira rama` | Crea o cambia a `feature/<clave>` en los componentes del Jira. |
+| `/jira off` | Ningún Jira activo. |
+
+Al activar un Jira, el siguiente mensaje lleva un bloque de contexto para el agente (carpeta, adjuntos, componentes, base, dónde van los documentos) y `.specify/feature.json` apunta a la carpeta del Jira, así que `/speckit-specify`, `/speckit-plan`, `/speckit-tasks` y `/speckit-implement` (en Codex `$speckit-…`) escriben ahí y no en `specs/`. El banner y `/status` muestran el Jira activo y su avance.
+
+Flujo típico: copias el Jira a `jira.txt` y dejas los adjuntos en la carpeta → `/jira <clave> <componentes>` → "analiza el Jira" o `/speckit-specify …` → `/speckit-plan` → `/speckit-tasks` → `/jira rama` → `/speckit-implement`.
+
+**El código manda.** Como otros cambian los componentes sin specs, las specs son documentos del cambio, no la verdad del sistema. Por eso `meta.yaml` guarda el commit base y `/jira` avisa cuántos commits entraron después; el `AGENTS.md` del workspace le pide al agente revisar `git log <base>..HEAD` y el código actual antes de planear o implementar.
 
 ## Formatos abiertos en tu proyecto
 
@@ -484,6 +540,7 @@ src/
     ├── local-tools.ts     # fs y terminales en tu máquina
     ├── project.ts         # raíz del proyecto y archivos en formato abierto
     ├── commands.ts        # comandos personalizados y /init
+    ├── workspace.ts       # workspace de componentes, Jiras y Spec Kit
     ├── render.ts          # herramientas, permisos y pie de cada turno
     ├── markdown.ts        # Markdown en streaming para la terminal
     ├── table.ts           # tablas: anchos, alineación y ajuste de texto con estilos
@@ -504,7 +561,7 @@ test/
 
 ## Hoja de ruta
 
-1. ~~Puente MCP de herramientas locales~~ (v0.2) · ~~Preset de OpenCode~~ (v0.3) · ~~Soporte de Windows en el puente~~ (v0.7) · ~~Reanudar sesiones y reconexión automática~~ (v0.9) · ~~Imágenes~~ (v0.10).
+1. ~~Puente MCP de herramientas locales~~ (v0.2) · ~~Preset de OpenCode~~ (v0.3) · ~~Soporte de Windows en el puente~~ (v0.7) · ~~Reanudar sesiones y reconexión automática~~ (v0.9) · ~~Imágenes~~ (v0.10) · ~~Workspace de componentes con Jiras y Spec Kit~~ (v0.11).
 2. Auditoría y políticas en el puente: registro firmado de operaciones, rutas y comandos prohibidos.
 3. Preset para Codex que desactive su shell interno.
 4. Sincronización en vivo de `AGENTS.md` y `.agents/` cuando cambian durante la sesión.
